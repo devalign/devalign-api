@@ -18,13 +18,24 @@ the upward inference engine — they are informational only.
 
 import asyncio
 import os
+import re
 import sys
+from collections import defaultdict
+from collections.abc import Sequence
+from uuid import UUID
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from src.ml_engine.domain.entities import SkillRelationType
+from sqlalchemy import delete
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.ml_engine.domain.entities import Skill, SkillRelationType, SkillStatus
+from src.ml_engine.infrastructure.models import SkillRelationModel
 from src.ml_engine.infrastructure.skill_repository import SQLSkillRepository
 from src.shared.database import AsyncSessionLocal
+
+_PAREN_SUFFIX_RE = re.compile(r"\s*\([^)]*\)\s*$")
+_EXCLUDED_ALIAS_KEYS = frozenset({"go"})
 
 # ---------------------------------------------------------------------------
 # Taxonomy definition
@@ -129,14 +140,136 @@ TAXONOMY: list[tuple[str, str, SkillRelationType]] = [
 ]
 
 
+def _pick_preferred_skill_id(candidates: Sequence[Skill]) -> UUID | None:
+    """Select the preferred skill ID, prioritizing canonical status deterministically."""
+    valid = [s for s in candidates if s.id is not None]
+    if not valid:
+        return None
+    valid.sort(
+        key=lambda s: (
+            0 if s.status == SkillStatus.CANONICAL else 1,
+            s.name.lower(),
+            str(s.id),
+        )
+    )
+    return valid[0].id
+
+
+def build_skill_name_index(all_skills: Sequence[Skill]) -> dict[str, UUID]:
+    """Build a case-insensitive lookup index for taxonomy resolution.
+
+    Resolution priority:
+    1. Exact lowercase skill name (canonical preferred).
+    2. Parenthetical-stripped skill name, e.g. 'Python (Programming Language)' -> 'python'.
+    3. Skill aliases (canonical preferred), excluding ambiguous bare 'go'.
+    """
+    exact_buckets: dict[str, list[Skill]] = defaultdict(list)
+    stripped_buckets: dict[str, list[Skill]] = defaultdict(list)
+    alias_buckets: dict[str, list[Skill]] = defaultdict(list)
+
+    for skill in all_skills:
+        if not skill.id:
+            continue
+        exact_key = skill.name.strip().lower()
+        exact_buckets[exact_key].append(skill)
+
+        stripped_key = _PAREN_SUFFIX_RE.sub("", skill.name).strip().lower()
+        if stripped_key and stripped_key != exact_key:
+            stripped_buckets[stripped_key].append(skill)
+
+        for alias in skill.aliases:
+            alias_key = alias.strip().lower()
+            if not alias_key or alias_key in _EXCLUDED_ALIAS_KEYS:
+                continue
+            alias_buckets[alias_key].append(skill)
+
+    name_to_id: dict[str, UUID] = {}
+    for key, candidates in exact_buckets.items():
+        chosen = _pick_preferred_skill_id(candidates)
+        if chosen is not None:
+            name_to_id[key] = chosen
+
+    for key, candidates in stripped_buckets.items():
+        if key not in name_to_id:
+            chosen = _pick_preferred_skill_id(candidates)
+            if chosen is not None:
+                name_to_id[key] = chosen
+
+    for key, candidates in alias_buckets.items():
+        if key not in name_to_id:
+            chosen = _pick_preferred_skill_id(candidates)
+            if chosen is not None:
+                name_to_id[key] = chosen
+
+    return name_to_id
+
+
+def resolve_taxonomy_edges(
+    all_skills: Sequence[Skill],
+    taxonomy: Sequence[tuple[str, str, SkillRelationType]] = TAXONOMY,
+) -> tuple[list[tuple[UUID, UUID, SkillRelationType]], list[str]]:
+    """Resolve taxonomy definitions to deduplicated (source_id, target_id, type) triples."""
+    name_to_id = build_skill_name_index(all_skills)
+    resolved: list[tuple[UUID, UUID, SkillRelationType]] = []
+    seen: set[tuple[UUID, UUID, SkillRelationType]] = set()
+    skipped: list[str] = []
+
+    for child_name, parent_name, rel_type in taxonomy:
+        child_id = name_to_id.get(child_name.strip().lower())
+        parent_id = name_to_id.get(parent_name.strip().lower())
+
+        if not child_id or not parent_id:
+            missing = []
+            if not child_id:
+                missing.append(f"child='{child_name}'")
+            if not parent_id:
+                missing.append(f"parent='{parent_name}'")
+            skipped.append(f"  SKIP ({rel_type.value}): {', '.join(missing)} not in catalog")
+            continue
+
+        if child_id == parent_id:
+            skipped.append(
+                f"  SKIP ({rel_type.value}): self-loop '{child_name}' -> '{parent_name}'"
+            )
+            continue
+
+        triple = (child_id, parent_id, rel_type)
+        if triple not in seen:
+            seen.add(triple)
+            resolved.append(triple)
+
+    return resolved, skipped
+
+
+async def remove_known_mislinked_edges(
+    session: AsyncSession,
+    all_skills: Sequence[Skill],
+) -> int:
+    """Remove mislinked Entity Framework -> C edge when C# (Programming Language) exists."""
+    by_exact = {s.name.strip().lower(): s.id for s in all_skills if s.id}
+    ef_id = by_exact.get("entity framework")
+    c_id = by_exact.get("c (programming language)")
+    csharp_id = by_exact.get("c# (programming language)")
+
+    if not (ef_id and c_id and csharp_id):
+        return 0
+
+    stmt = delete(SkillRelationModel).where(
+        SkillRelationModel.source_skill_id == ef_id,
+        SkillRelationModel.target_skill_id == c_id,
+        SkillRelationModel.relation_type == SkillRelationType.REQUIRES.value,
+    )
+    result = await session.execute(stmt)
+    return int(getattr(result, "rowcount", 0) or 0)
+
+
 async def seed_taxonomy() -> None:
-    """Resolve skill names to IDs and insert the taxonomy edges."""
+    """Resolve skill names to IDs, prune mislinked edges, and insert taxonomy edges."""
     print("Starting skill taxonomy seed...")
 
     async with AsyncSessionLocal() as session:
         repo = SQLSkillRepository(session)
 
-        # Load all skills and build a case-insensitive name → id index
         all_skills = await repo.get_all_skills()
         if not all_skills:
             print(
@@ -145,27 +278,16 @@ async def seed_taxonomy() -> None:
             )
             return
 
-        name_to_id = {s.name.lower(): s.id for s in all_skills if s.id}
         print(f"  Loaded {len(all_skills)} skills from catalog.")
 
-        # Resolve taxonomy definitions to (source_id, target_id, type) triples
-        resolved: list[tuple] = []
-        skipped: list[str] = []
+        removed = await remove_known_mislinked_edges(session, all_skills)
+        if removed:
+            print(
+                f"  Removed {removed} mislinked edge(s) "
+                "(Entity Framework -> C (Programming Language))."
+            )
 
-        for child_name, parent_name, rel_type in TAXONOMY:
-            child_id = name_to_id.get(child_name.lower())
-            parent_id = name_to_id.get(parent_name.lower())
-
-            if not child_id or not parent_id:
-                missing = []
-                if not child_id:
-                    missing.append(f"child='{child_name}'")
-                if not parent_id:
-                    missing.append(f"parent='{parent_name}'")
-                skipped.append(f"  SKIP ({rel_type.value}): {', '.join(missing)} not in catalog")
-                continue
-
-            resolved.append((child_id, parent_id, rel_type))
+        resolved, skipped = resolve_taxonomy_edges(all_skills, TAXONOMY)
 
         if skipped:
             print(f"\n  [WARNING] Skipped {len(skipped)} edges (skills not in catalog):")
